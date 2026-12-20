@@ -71,25 +71,24 @@ with st.sidebar:
         key="allow_cloud_model",
         disabled=not has_api_key,
         help=(
-            "When enabled, the configured provider receives your question and selected schema metadata. "
-            "OpenRouter may route the request to one of its model providers. Database rows, results, "
-            "and credentials are never included."
+            "When enabled, Google Gemini receives your question and selected schema metadata. "
+            "Database rows, query results, and credentials are never included."
         ),
     )
     if has_api_key:
-        st.caption(f"Provider: {model_info['provider']} · Model: {model_info['model']}")
+        st.caption(f"Provider: Google Gemini · Model: {model_info['model']}")
         if st.session_state.allow_cloud_model:
             st.caption(
-                "The provider receives your question and selected schema only. OpenRouter may route them to a model provider; database rows and query results stay in this app."
+                "Gemini receives your question and selected schema metadata only; database rows and query results stay in this app."
             )
         else:
             st.caption(
-                "Model interpretation is off. Turn on the checkbox above to use the provider; only your question and selected schema will be sent."
+                "Model interpretation is off. Turn on the checkbox above to use Gemini; only your question and selected schema will be sent."
             )
     elif model_info["configuration_error"]:
-        st.caption("TEXT2SQL_PROVIDER must be set to auto, openrouter, or groq.")
+        st.caption("Install the google-genai package (`pip install -r requirements.txt`) to enable Gemini.")
     else:
-        st.caption("Set OPENROUTER_API_KEY or GROQ_API_KEY in the app environment to enable model interpretation.")
+        st.caption("Set GEMINI_API_KEY in .env or your environment to enable Gemini interpretation.")
 
     st.number_input(
         "Default row limit",

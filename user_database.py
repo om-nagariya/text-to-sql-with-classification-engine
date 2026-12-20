@@ -1019,3 +1019,101 @@ def execute_read_only_query(
                 "and try a simpler question. No query results were sent to the model."
             ),
         }
+
+
+def execute_read_only_sql(
+    session: DatabaseSession,
+    sql: str,
+    *,
+    row_limit: int = 10,
+) -> dict[str, Any]:
+    """Validate and execute a single read-only SQL query safely.
+
+    Blocks destructive statements before execution, enforces read-only database
+    guards and timeouts, and bounds returned rows.
+    """
+    from planner import validate_read_only_sql
+
+    is_safe, reason = validate_read_only_sql(sql, dialect=session.dialect)
+    if not is_safe:
+        return {
+            "status": "error",
+            "rows": [],
+            "row_count": 0,
+            "truncated": False,
+            "limit": None,
+            "safe_error": reason,
+            "raw_error": reason,
+            "blocked": True,
+        }
+
+    cap = (
+        row_limit
+        if isinstance(row_limit, int) and not isinstance(row_limit, bool)
+        else 10
+    )
+    cap = max(1, min(cap, MAX_RESULT_ROWS))
+    cleaned_sql = sql.strip().rstrip(";").strip()
+
+    try:
+        with session.engine.connect() as connection:
+            if session.dialect in {"mysql", "postgresql"}:
+                connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+                if session.dialect == "postgresql":
+                    connection.exec_driver_sql(
+                        f"SET LOCAL statement_timeout = '{QUERY_TIMEOUT_MS}ms'"
+                    )
+                else:
+                    connection.exec_driver_sql(
+                        f"SET SESSION MAX_EXECUTION_TIME = {QUERY_TIMEOUT_MS}"
+                    )
+            elif session.dialect == "sqlite":
+                raw_connection = connection.connection.driver_connection
+                deadline = time.monotonic() + QUERY_TIMEOUT_MS / 1000
+                raw_connection.set_progress_handler(
+                    lambda: int(time.monotonic() >= deadline), 1000
+                )
+
+            try:
+                result = connection.execute(text(cleaned_sql))
+                rows = []
+                for record in result.mappings().fetchmany(cap + 1):
+                    row = {}
+                    for key, value in record.items():
+                        if isinstance(value, str) and len(value) > MAX_CELL_CHARACTERS:
+                            value = value[:MAX_CELL_CHARACTERS] + "…"
+                        elif isinstance(value, (bytes, bytearray, memoryview)):
+                            value = f"[binary value omitted; {len(value)} bytes]"
+                        row[key] = value
+                    rows.append(row)
+            finally:
+                if session.dialect == "sqlite":
+                    connection.connection.driver_connection.set_progress_handler(None, 0)
+
+        truncated = len(rows) > cap
+        rows = rows[:cap]
+        return {
+            "status": "ok" if rows else "empty",
+            "rows": rows,
+            "row_count": len(rows),
+            "truncated": truncated,
+            "limit": cap,
+            "safe_error": None,
+            "raw_error": None,
+        }
+    except Exception as error:
+        orig = getattr(error, "orig", error)
+        raw_error = str(orig).strip()[:300]
+        return {
+            "status": "error",
+            "rows": [],
+            "row_count": 0,
+            "truncated": False,
+            "limit": cap,
+            "safe_error": (
+                "The database couldn't run this read-only query. Check the generated SQL "
+                "or rephrase your question."
+            ),
+            "raw_error": raw_error,
+            "blocked": False,
+        }

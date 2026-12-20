@@ -65,7 +65,7 @@ st.write(
 )
 
 st.info(
-    "Privacy: the configured model provider (Groq by default) receives your question and selected schema metadata only when model "
+    "Privacy: Google Gemini receives your question and selected schema metadata only when model "
     "interpretation is enabled. Database rows, query results, and connection "
     "passwords are not included in model requests. Queries run on this app's "
     "machine. Uploaded SQLite files and imported MySQL dumps are stored "

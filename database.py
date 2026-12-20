@@ -31,6 +31,13 @@ QUERY_SQL = {
         ORDER BY e.salary DESC, e.name COLLATE NOCASE
         LIMIT ?
     """,
+    "lowest_employees_by_salary": """
+        SELECT e.name AS employee, d.name AS department, e.salary AS salary
+        FROM employees AS e
+        JOIN departments AS d ON e.department_id = d.id
+        ORDER BY e.salary ASC, e.name COLLATE NOCASE
+        LIMIT ?
+    """,
     "list_employees_by_department": """
         SELECT e.name AS employee, d.name AS department, e.salary AS salary
         FROM employees AS e
@@ -63,6 +70,7 @@ _DEPARTMENT_OPERATIONS = {
 }
 _LIMIT_OPERATIONS = {
     "top_employees_by_salary",
+    "lowest_employees_by_salary",
     "list_employees_by_department",
     "employee_count_by_department",
 }

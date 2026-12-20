@@ -30,6 +30,10 @@
 - Simple row-list requests that name one exact table and simple column-list requests can be planned locally, then still go through the schema validator and read-only preview. The configured model ID is visible in the sidebar to help diagnose account/model settings.
 - The model client can use Groq or OpenRouter through the same OpenAI-compatible SDK. OpenRouter can be selected with `OPENROUTER_API_KEY`; the default model is its `openrouter/free` router, with local Pydantic validation retained.
 - Tightened offline schema-question detection so mentioning a source such as “from the student table” no longer returns schema metadata instead of planning a data query. The UI now states clearly when model interpretation is off; sending question/schema metadata remains an explicit opt-in.
+- Made sample interpretation tolerant of paraphrases: it resolves department values written in the question (including “sales team” and mild typos) against the local database, treats “average/mean/avg” as the sample's only numeric measure (salary), and understands “show average sales” in one turn. Clarifications still ask for a genuinely missing department. Follow-up replies use the same department resolver.
+- Strengthened the optional model prompts with synonym, value-versus-column, and few-shot guidance for both sample intents and custom-schema plans. Model drafts still cannot contain SQL, and missing fields are backed by local resolution.
+- Fixed a latent ranking crash: plan summaries are now formatted only for the chosen operation, so “who earns the most” no longer raises a `KeyError` for a missing department.
+- Added `test_query_interpretation.py` (stdlib `unittest`) covering the reported conversation, paraphrases, clarifications, ranking, and bound-value safety.
 
 ## Next learning checkpoint
 

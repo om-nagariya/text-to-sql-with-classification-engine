@@ -72,16 +72,17 @@ If `TEXT2SQL_PROVIDER` is `auto` or unset, the app chooses OpenRouter when `OPEN
 
 ## Try the sample questions
 
+- Show average sales (understood as average salary in the Sales department)
 - What is the average salary in IT?
-- What is the average salary in Sales?
+- What's the average pay for the sales team?
 - Show me the top employees. Reply “yes” to confirm salary ranking.
 - Show me the top 2 employees by salary.
-- Who is the highest-paid employee?
-- List employees in Sales.
-- How many employees are in IT?
+- Who earns the most?
+- List everyone in the IT team.
+- How many people work in Sales?
 - Count employees by department.
 
-You can view the plan in plain language, expand **Show SQL preview** if you want to study the SQL, and click **Run read-only query** to see the result rows.
+The sample interpreter also tolerates mild typos and department names written without the word “department”. It still asks which department to use when a question such as “average salary” genuinely leaves one out. You can view the plan in plain language, expand **Show SQL preview** if you want to study the SQL, and click **Run read-only query** to see the result rows.
 
 ## Learn the 20% that does most of the work
 
@@ -101,6 +102,7 @@ Trace one question through five concepts: recognize intent, clarify missing info
 - `app.py` sets up shared app state and navigation.
 - `app_pages/ask.py` provides the query chat, preview, retry, and result view.
 - `app_pages/database_setup.py` provides the database connection page.
+- `test_query_interpretation.py` checks sample-question interpretation with the standard library's `unittest` (run `python -m unittest -v test_query_interpretation`).
 
 ## Scope and limitations
 

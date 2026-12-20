@@ -7,11 +7,27 @@ import uuid
 
 import streamlit as st
 
-from conversation import new_conversation_state, process_user_message, record_result
+from conversation import (
+    append_turn,
+    format_conversation_context,
+    new_conversation_state,
+    process_user_message,
+    record_result,
+)
 from database import execute_plan
-from llm_interpreter import interpret_database_plan
+from llm_interpreter import (
+    LLMInterpreterError,
+    classify_and_generate_sql,
+    correct_sql_query,
+)
+from planner import validate_read_only_sql
 from result_formatter import explain_result
-from user_database import UnsafeQueryError, build_safe_query_plan, execute_read_only_query
+from user_database import (
+    UnsafeQueryError,
+    build_safe_query_plan,
+    execute_read_only_query,
+    execute_read_only_sql,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,55 +43,37 @@ def _safe_provider_details(error: Exception) -> str | None:
 
 
 def _planning_failure_message(error: Exception, *, custom_database: bool) -> str:
-    """Explain provider failures without exposing request contents or credentials."""
-    error_name = type(error).__name__
-    status = getattr(error, "status_code", None)
-    if not isinstance(status, int):
-        status = None
-
-    if isinstance(error, RuntimeError) and str(error) in {
-        "GROQ_API_KEY is not configured.",
-        "OPENROUTER_API_KEY is not configured.",
-    }:
-        explanation = "The selected provider's API key is missing. Set OPENROUTER_API_KEY or GROQ_API_KEY in the app environment and restart it."
-    elif isinstance(error, RuntimeError) and "TEXT2SQL_PROVIDER must be" in str(error):
-        explanation = "The provider setting is invalid. Set TEXT2SQL_PROVIDER to auto, openrouter, or groq."
-    elif status == 401 or error_name == "AuthenticationError":
-        explanation = "The selected provider rejected its API key. Check the key for the provider shown in the sidebar, then restart the app."
-    elif status == 403 or error_name in {"PermissionDeniedError", "ForbiddenError"}:
-        explanation = "The provider denied access to this model or account. Check model access and account limits with that provider."
-    elif status == 404 or error_name == "NotFoundError":
-        explanation = "The configured model or API endpoint was not found. Check TEXT2SQL_MODEL and TEXT2SQL_BASE_URL."
-    elif status == 413:
-        explanation = "The selected schema is too large for one model request. On Database setup, select fewer relevant tables and try again."
-    elif status == 402:
-        explanation = "The provider says the request needs more available credits or exceeded its spending limit. Check the account's balance and limits."
-    elif status == 429 or error_name == "RateLimitError":
-        explanation = "The provider rate-limited the request or the account reached its usage limit. Wait briefly, check its limits, then retry."
-    elif status in {400, 422}:
-        provider_details = _safe_provider_details(error)
-        diagnostic = f" Provider detail: {provider_details}." if provider_details else f" Safe diagnostic: HTTP {status}."
-        explanation = (
-            "The model provider rejected the request. Check that the configured model supports JSON responses and that the API endpoint is correct; "
-            "if the provider identifies a request field, the safe field name is shown here."
-            f"{diagnostic}"
-        )
-    elif status is not None and status >= 500:
-        explanation = "The model provider is temporarily unavailable. Wait briefly and retry."
-    elif error_name in {"APIConnectionError", "APITimeoutError", "Timeout"}:
-        explanation = "The app couldn't reach the model provider before the request timed out. Check the internet connection and retry."
-    elif error_name == "ValidationError":
-        explanation = "The model response didn't match the app's required plan format. Retry once; if it repeats, check the configured model."
-    elif isinstance(error, RuntimeError) and "did not return a structured" in str(error):
-        explanation = "The model returned an empty plan. Retry the question or check the configured model."
+    """Explain Gemini failures cleanly without exposing request contents or credentials."""
+    if isinstance(error, LLMInterpreterError):
+        explanation = error.user_message
     else:
-        diagnostic = f"Safe diagnostic: {error_name}"
-        if status is not None:
-            diagnostic += f" (HTTP {status})"
-        explanation = f"The model couldn't prepare a query plan. {diagnostic}. Check the model/API settings, then retry."
+        error_name = type(error).__name__
+        status = getattr(error, "status_code", None) or getattr(error, "code", None)
+        if not isinstance(status, int):
+            status = None
+
+        if status == 401:
+            explanation = "Google Gemini rejected your GEMINI_API_KEY. Check the key in .env and restart the app."
+        elif status == 403:
+            explanation = "Google Gemini denied access to this model or account. Check permissions and limits in Google AI Studio."
+        elif status == 404:
+            explanation = "The configured Gemini model was not found. Check GEMINI_MODEL in .env."
+        elif status == 413:
+            explanation = "The selected schema is too large for one Gemini request. On Database setup, select fewer relevant tables and try again."
+        elif status == 429:
+            explanation = "The Gemini API rate limit or quota was reached. Wait briefly, check your usage limits, and retry."
+        elif status is not None and status >= 500:
+            explanation = "Google Gemini is temporarily unavailable. Wait briefly and retry."
+        elif error_name == "ValidationError":
+            explanation = "Gemini returned JSON that didn't match the required schema. Please retry your question."
+        else:
+            diagnostic = f"Safe diagnostic: {error_name}"
+            if status is not None:
+                diagnostic += f" (HTTP {status})"
+            explanation = f"Gemini couldn't prepare a response. {diagnostic}. Check your GEMINI_API_KEY and GEMINI_MODEL settings, then retry."
 
     privacy = (
-        "No database query ran, and no database rows or query results were sent to the model."
+        "No database query ran, and no database rows or query results were sent to Gemini."
         if custom_database
         else "No database query ran."
     )
@@ -297,6 +295,9 @@ def _decision_to_messages(decision: dict, *, mode: str, database_id: str) -> Non
                 "decision": decision, "plan": decision["plan"],
                 "sql": decision.get("sql"), "result": None, "explanation": None,
                 "statement": decision.get("statement"),
+                "original_question": decision.get("original_question", ""),
+                "self_corrected": False,
+                "corrected_note": None,
             }
         )
         return
@@ -334,41 +335,103 @@ def _followup_as_question(pending: dict | None, prompt: str) -> str:
     return f"{action} {prompt}" if action else prompt
 
 
-def _plan_custom_question(question: str) -> dict:
-    """Get a structured schema-only plan, then build SQL locally."""
-    database = st.session_state.active_database
-    draft = interpret_database_plan(
-        question, database.schema_context, database.dialect
-    )
-    try:
-        return build_safe_query_plan(
-            database,
-            draft,
-            requested_limit=st.session_state.get("default_row_limit", 10),
-        )
-    except UnsafeQueryError as error:
+def _decision_from_gemini_response(
+    response: dict,
+    *,
+    question: str,
+    dialect: str,
+    row_limit: int,
+) -> dict:
+    """Convert a structured ClassificationSQLResponse into an app decision."""
+    intent = response.get("intent")
+    explanation = (response.get("explanation") or "").strip()
+    clarification = (response.get("clarification_question") or "").strip()
+    sql_query = (response.get("sql_query") or "").strip()
+
+    if response.get("needs_clarification") or intent == "clarification_needed":
+        prompt_text = clarification or explanation or "Could you clarify which table, column, or filter you mean?"
+        if explanation and clarification and explanation.casefold() != clarification.casefold():
+            prompt_text = f"{explanation}\n\n{clarification}"
+        return {
+            "status": "needs_clarification",
+            "message": prompt_text,
+            "pending": {
+                "kind": "generic",
+                "original_question": question,
+                "clarification_question": clarification or prompt_text,
+            },
+        }
+
+    if intent == "general_chat":
+        return {
+            "status": "message",
+            "message": explanation or "Ask a question about the connected database tables and columns.",
+        }
+
+    if intent == "out_of_scope" or intent != "sql_query":
         return {
             "status": "unsupported",
-            "message": f"I couldn't safely prepare that query. {error} No query was sent to the database.",
+            "message": explanation or "That request is outside the scope of the connected database schema.",
         }
+
+    is_safe, safety_reason = validate_read_only_sql(sql_query, dialect=dialect)
+    if not is_safe:
+        return {
+            "status": "unsupported",
+            "message": f"Blocked generated query for safety. {safety_reason}",
+        }
+
+    summary = explanation or "Read-only SQL query generated for your question."
+    return {
+        "status": "ready",
+        "summary": summary,
+        "plan": {
+            "operation": "generated_sql",
+            "limit": max(1, min(int(row_limit), 50)),
+            "explanation": summary,
+        },
+        "statement": None,
+        "sql": sql_query,
+        "parameters": None,
+        "original_question": question,
+    }
+
+
+def _plan_custom_question(question: str, *, conversation_context: str = "") -> dict:
+    """Classify the request and generate validated read-only SQL via Gemini."""
+    database = st.session_state.active_database
+    response = classify_and_generate_sql(
+        question,
+        database.schema_context,
+        dialect=database.dialect,
+        conversation_context=conversation_context,
+    )
+    return _decision_from_gemini_response(
+        response,
+        question=question,
+        dialect=database.dialect,
+        row_limit=st.session_state.get("default_row_limit", 10),
+    )
 
 
 def _retry_custom_question(message: dict) -> None:
     if message["database_id"] != st.session_state.database_id:
         _add_text("The active database changed. Please ask your question again.")
         return
+    context = format_conversation_context(st.session_state.conversation)
     try:
-        decision = _plan_custom_question(message["question"])
+        decision = _plan_custom_question(message["question"], conversation_context=context)
     except Exception as error:
         status = getattr(error, "status_code", None)
         logger.error("Custom query planning failed (type=%s, status=%s).", type(error).__name__, status)
         message["text"] = _planning_failure_message(error, custom_database=True)
         return
-    st.session_state.custom_pending = (
-        {"question": message["question"]}
-        if decision.get("status") == "needs_clarification"
-        else None
-    )
+    if decision.get("status") == "needs_clarification":
+        st.session_state.custom_pending = {"question": message["question"]}
+        st.session_state.conversation["pending"] = decision.get("pending")
+    else:
+        st.session_state.custom_pending = None
+        st.session_state.conversation["pending"] = None
     _decision_to_messages(decision, mode="custom", database_id=st.session_state.database_id)
 
 
@@ -394,24 +457,74 @@ def _retry_sample_question(message: dict) -> None:
     _decision_to_messages(decision, mode="sample", database_id=st.session_state.database_id)
 
 
+def _execute_custom_message_with_retry(message: dict) -> tuple[dict, str]:
+    """Run a custom/generated read-only query; self-correct once on SQL errors."""
+    database = st.session_state.active_database
+    row_limit = message["plan"].get("limit", 10)
+    if message["plan"].get("operation") == "generated_sql":
+        result = execute_read_only_sql(database, message["sql"], row_limit=row_limit)
+        if (
+            result.get("status") == "error"
+            and not result.get("blocked")
+            and not message.get("self_corrected")
+            and st.session_state.get("allow_cloud_model", False)
+            and result.get("raw_error")
+        ):
+            message["self_corrected"] = True
+            try:
+                fixed = correct_sql_query(
+                    question=message.get("original_question") or message["decision"].get("summary", ""),
+                    failed_sql=message["sql"],
+                    error_message=result["raw_error"],
+                    schema_context=database.schema_context,
+                    dialect=database.dialect,
+                )
+            except Exception as error:
+                logger.warning("SQL self-correction skipped (%s).", type(error).__name__)
+            else:
+                fixed_sql = (fixed.get("sql_query") or "").strip()
+                if fixed.get("intent") == "sql_query" and fixed_sql:
+                    is_safe, _ = validate_read_only_sql(fixed_sql, dialect=database.dialect)
+                    if is_safe:
+                        message["sql"] = fixed_sql
+                        if fixed.get("explanation"):
+                            message["plan"]["explanation"] = fixed["explanation"].strip()
+                            message["decision"]["summary"] = fixed["explanation"].strip()
+                        message["corrected_note"] = (
+                            "The initial query hit a database error, so Gemini automatically "
+                            "corrected the SQL and retried once."
+                        )
+                        result = execute_read_only_sql(database, fixed_sql, row_limit=row_limit)
+    else:
+        result = execute_read_only_query(database, message["statement"], row_limit=row_limit)
+
+    explanation = explain_result(message["plan"], result)
+    return result, explanation
+
+
 def _render_plan(message: dict) -> None:
     decision = message["decision"]
-    st.markdown(f"**Plan:** {decision['summary']}")
+    st.markdown(f"**Explanation:** {decision['summary']}")
     if decision.get("confirmed_choices"):
         st.write("Understood:", decision["confirmed_choices"])
     if decision.get("assumptions"):
         count = decision["assumptions"].get("result_limit")
         if count:
             st.caption(f"Showing up to {count} rows unless you ask for fewer.")
+    if message.get("corrected_note"):
+        st.info(message["corrected_note"])
     if message["mode"] == "custom":
-        st.caption("The model received your question and selected schema metadata only. It returned a structured plan; this app built the SQL locally. Database rows and query results stay out of model requests.")
-        st.caption(f"Maximum rows for this plan: {decision['plan'].get('limit', st.session_state.get('default_row_limit', 10))}.")
+        st.caption(
+            "Gemini received your question and selected schema metadata only. "
+            "Database rows and query results stay in this app."
+        )
+        st.caption(f"Maximum rows for this query: {decision['plan'].get('limit', st.session_state.get('default_row_limit', 10))}.")
 
-    with st.expander("Show SQL preview", expanded=False):
+    with st.expander("Generated SQL query", expanded=True):
         st.code(message["sql"], language="sql")
         if decision.get("parameters"):
             st.write("Bound values:", decision["parameters"])
-        st.caption("Review this query before running it. Filter values are bound separately. The app uses read-only safeguards and displays at most 50 rows.")
+        st.caption("Read-only safety checks are enforced before execution (at most 50 rows displayed).")
 
     if message.get("result") is None:
         if message["database_id"] != st.session_state.database_id:
@@ -422,29 +535,18 @@ def _render_plan(message: dict) -> None:
                 result = execute_plan(message["plan"])
                 explanation = explain_result(message["plan"], result)
             else:
-                result = execute_read_only_query(
-                    st.session_state.active_database,
-                    message["statement"],
-                    row_limit=message["plan"].get("limit", 10),
-                )
-                if result.get("status") == "error":
-                    explanation = result.get("safe_error", "The query could not run safely.")
-                elif result.get("status") == "empty":
-                    explanation = "The query ran, but no rows matched."
-                else:
-                    explanation = f"Returned {result['row_count']} rows."
-                    if result.get("truncated"):
-                        explanation += f" Showing the first {result['limit']} rows."
+                result, explanation = _execute_custom_message_with_retry(message)
             message["result"] = result
             message["explanation"] = explanation
-            if message["mode"] == "sample":
-                record_result(st.session_state.conversation, explanation)
+            record_result(st.session_state.conversation, explanation)
             st.rerun()
         return
 
     result = message["result"]
     if result.get("status") == "error":
         st.error(message["explanation"])
+        if result.get("raw_error") and not result.get("blocked"):
+            st.caption(f"Database message: {result['raw_error']}")
     else:
         st.success(message["explanation"])
         if result.get("rows"):
@@ -512,6 +614,9 @@ if prompt:
     st.session_state.messages.append({"role": "user", "kind": "text", "text": prompt})
     database = st.session_state.active_database
     if database.database_type == "Sample SQLite":
+        if local_answer := _local_custom_answer(prompt, database.schema):
+            st.session_state.messages.append({"role": "assistant", **local_answer})
+            st.rerun()
         pending_before = st.session_state.conversation.get("pending")
         retry_question = _followup_as_question(pending_before, prompt)
         try:
@@ -539,18 +644,24 @@ if prompt:
         normalized = prompt.strip().casefold().strip("?.! '")
         if pending and normalized in {"cancel", "never mind", "nevermind"}:
             st.session_state.custom_pending = None
+            st.session_state.conversation["pending"] = None
+            append_turn(st.session_state.conversation, "user", prompt)
+            append_turn(st.session_state.conversation, "assistant", "Okay, I cancelled that request.")
             _add_text("Okay, I cancelled that request.")
         elif local_answer := _local_custom_answer(prompt, database.schema):
             st.session_state.messages.append({"role": "assistant", **local_answer})
         elif not pending and (local_decision := _local_named_table_plan(prompt, database)):
             st.session_state.custom_pending = None
+            st.session_state.conversation["pending"] = None
             _decision_to_messages(local_decision, mode="custom", database_id=st.session_state.database_id)
         elif not st.session_state.get("allow_cloud_model", False):
-            _add_text("Model interpretation is turned off. Turn on ‘Allow model interpretation’ in the sidebar to let the configured provider prepare data questions. It receives only your question and selected schema; database rows and query results stay in this app.")
+            _add_text("Model interpretation is turned off. Turn on ‘Allow model interpretation’ in the sidebar to let Google Gemini prepare data questions. It receives only your question and selected schema; database rows and query results stay in this app.")
         else:
+            context = format_conversation_context(st.session_state.conversation)
             question = f"Original question: {pending['question']}\nUser clarification: {prompt}" if pending else prompt
+            append_turn(st.session_state.conversation, "user", prompt)
             try:
-                decision = _plan_custom_question(question)
+                decision = _plan_custom_question(question, conversation_context=context)
             except Exception as error:
                 status = getattr(error, "status_code", None)
                 logger.error("Custom query planning failed (type=%s, status=%s).", type(error).__name__, status)
@@ -562,6 +673,17 @@ if prompt:
                     "custom",
                 )
             else:
-                st.session_state.custom_pending = {"question": question} if decision.get("status") == "needs_clarification" else None
+                if decision.get("status") == "needs_clarification":
+                    st.session_state.custom_pending = {"question": question}
+                    st.session_state.conversation["pending"] = decision.get("pending")
+                    append_turn(st.session_state.conversation, "assistant", decision.get("message", ""))
+                else:
+                    st.session_state.custom_pending = None
+                    st.session_state.conversation["pending"] = None
+                    append_turn(
+                        st.session_state.conversation,
+                        "assistant",
+                        decision.get("summary") or decision.get("message", ""),
+                    )
                 _decision_to_messages(decision, mode="custom", database_id=st.session_state.database_id)
     st.rerun()
